@@ -1,0 +1,64 @@
+name: Build and Release VCamp Desktop (Windows x64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-installer:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'desktop/package-lock.json'
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Typecheck & build Windows NSIS installer
+        working-directory: desktop
+        env:
+          VITE_API_BASE_URL: https://vdart-comp.onrender.com
+        run: |
+          npx tsc --noEmit
+          npm run dist:win
+
+      - name: Verify installer & compute SHA-256
+        shell: pwsh
+        run: |
+          $exe = "desktop/dist-electron/VCamp-Setup.exe"
+          if (-not (Test-Path $exe)) { throw "Installer missing: $exe" }
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item $exe "release-artifacts/VCamp-Setup.exe" -Force
+          "$hash  VCamp-Setup.exe" | Set-Content -Path "release-artifacts/SHA256SUMS.txt" -Encoding ASCII
+          Get-Item "release-artifacts/VCamp-Setup.exe" | Select-Object Name, Length
+
+      - name: Publish VCamp-Setup.exe to GitHub Release (v1.0.0)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: VCamp Desktop v1.0.0 (Windows x64)
+          body: |
+            ## VDart Companion (VCamp) Desktop Installer — Windows x64
+
+            Cloud-connected desktop companion powered by `https://vdart-comp.onrender.com`.
+
+            - **Installer:** `VCamp-Setup.exe` (NSIS x64, Windows 10 / 11)
+            - **Characters Included:** Sheru Bhai (default), Athletic Man, Athletic Women
+            - **Verification:** Compare file hash against `SHA256SUMS.txt` (`Get-FileHash .\VCamp-Setup.exe -Algorithm SHA256`)
+          draft: false
+          prerelease: false
+          make_latest: true
+          files: |
+            release-artifacts/VCamp-Setup.exe
+            release-artifacts/SHA256SUMS.txt

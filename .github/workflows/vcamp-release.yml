@@ -1,0 +1,144 @@
+name: VCamp Desktop Auto-Update Release (Windows x64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-vcamp-desktop:
+    name: Build, Verify & Publish VCamp Windows Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'desktop/package-lock.json'
+
+      - name: Verify SemVer & Tag-Version Consistency
+        shell: pwsh
+        run: |
+          $ver = (@'
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('desktop/package.json', 'utf8'));
+            const lock = JSON.parse(fs.readFileSync('desktop/package-lock.json', 'utf8'));
+            const pkgVer = String(pkg.version || '').trim();
+            const lockVer = String(lock.version || '').trim();
+            const lockRootVer = String((lock.packages && lock.packages[''] && lock.packages[''].version) || '').trim();
+            if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(pkgVer)) {
+              console.error('Invalid semantic version in desktop/package.json:', pkgVer);
+              process.exit(1);
+            }
+            if (pkgVer !== lockVer || pkgVer !== lockRootVer) {
+              console.error(`Version mismatch between package.json (${pkgVer}) and package-lock.json (${lockVer} / ${lockRootVer})`);
+              process.exit(1);
+            }
+            process.stdout.write(pkgVer);
+'@ | node -)
+          if ($LASTEXITCODE -ne 0 -or -not $ver) { throw "SemVer / lockfile check failed" }
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+            $tagVer = $tag -replace '^v', ''
+            if ($tagVer -ne $ver) {
+              throw "Release tag version ($tagVer from $tag) does not match desktop/package.json version ($ver)"
+            }
+          }
+          Write-Host "Verified SemVer version consistency: $ver"
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Run Typecheck & Desktop / Auto-Updater Tests
+        shell: pwsh
+        run: |
+          Push-Location desktop
+          npx tsc --noEmit
+          if ($LASTEXITCODE -ne 0) { throw "TypeScript check failed" }
+          Pop-Location
+
+          node tests/test_auto_updater.cjs
+          if ($LASTEXITCODE -ne 0) { throw "Updater test suite failed" }
+          node tests/test_services.js
+          if ($LASTEXITCODE -ne 0) { throw "Service tests failed" }
+          node tests/test_screen_fit.js
+          if ($LASTEXITCODE -ne 0) { throw "Screen fit tests failed" }
+          node tests/test_actions_layout.js
+          if ($LASTEXITCODE -ne 0) { throw "Actions layout tests failed" }
+          node tests/test_athletic_man_integration.mjs
+          if ($LASTEXITCODE -ne 0) { throw "GLB integration tests failed" }
+
+      - name: Build Windows NSIS Installer
+        shell: pwsh
+        env:
+          VITE_API_BASE_URL: https://vdart-comp.onrender.com/api
+        run: |
+          $tagName = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "" }
+          & .\scripts\build_windows_installer.ps1 -ApiBaseUrl $env:VITE_API_BASE_URL -ReleaseTag $tagName
+          if ($LASTEXITCODE -ne 0) { throw "Windows installer build failed" }
+
+      - name: Verify Installer, SHA256SUMS.txt & latest.json
+        shell: pwsh
+        run: |
+          $exe = "release/VCamp-Setup.exe"
+          $sums = "release/SHA256SUMS.txt"
+          $manifestPath = "release/latest.json"
+
+          foreach ($f in @($exe, $sums, $manifestPath)) {
+            if (-not (Test-Path $f) -or ((Get-Item $f).Length -eq 0)) {
+              throw "Required release artifact missing or empty: $f"
+            }
+          }
+
+          $actualHash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+          $pkg = Get-Content "desktop/package.json" -Raw | ConvertFrom-Json
+
+          if ([string]$manifest.version -ne [string]$pkg.version) {
+            throw "latest.json version mismatch: $($manifest.version) vs $($pkg.version)"
+          }
+          if ([string]$manifest.sha256 -ne $actualHash) {
+            throw "latest.json sha256 mismatch: $($manifest.sha256) vs $actualHash"
+          }
+          if ([string]$manifest.url -notmatch '^https://github\.com/vdartacademy3/Vdart-comp/releases/download/v.+?/VCamp-Setup\.exe$') {
+            throw "Unexpected latest.json url: $($manifest.url)"
+          }
+
+          $sumsLine = (Get-Content $sums -Raw).Trim()
+          if ($sumsLine -notmatch "^$actualHash\s+VCamp-Setup\.exe$") {
+            throw "SHA256SUMS.txt mismatch: $sumsLine"
+          }
+
+          $releaseTag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "v$($pkg.version)" }
+          "RELEASE_TAG=$releaseTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Verified all 3 release artifacts cleanly (Tag=$releaseTag, SHA256=$actualHash, Size=$((Get-Item $exe).Length) bytes)"
+
+      - name: Publish GitHub Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: VCamp Desktop ${{ env.RELEASE_TAG }}
+          body: |
+            ## VDart Companion (VCamp) Desktop Release (${{ env.RELEASE_TAG }})
+
+            - **Feed Endpoint:** `https://github.com/vdartacademy3/Vdart-comp/releases/latest/download/latest.json`
+            - **Installer:** `VCamp-Setup.exe` (NSIS x64, Windows 10 / 11)
+            - **Integrity:** Verified via `latest.json` & `SHA256SUMS.txt` (`Get-FileHash .\VCamp-Setup.exe -Algorithm SHA256`)
+            - **Backend:** Cloud-connected to `https://vdart-comp.onrender.com`
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            release/VCamp-Setup.exe
+            release/latest.json
+            release/SHA256SUMS.txt
