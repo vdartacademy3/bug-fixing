@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
@@ -76,6 +77,13 @@ async def chat_with_companion(
     current_employee: Employee = Depends(get_current_employee),
     db: Session = Depends(get_db),
 ):
+    clean_message = (request.message or "").strip()
+    if not clean_message:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Message cannot be empty.",
+        )
+
     profile = companion_service.get_or_create_profile(db, current_employee)
 
     conv_id = request.conversation_id
@@ -91,7 +99,10 @@ async def chat_with_companion(
         if not conv:
             raise HTTPException(status_code=404, detail="Conversation not found or access denied")
     else:
-        conv = Conversation(employee_id=current_employee.id, title="Desktop Chat")
+        auto_title = " ".join(clean_message.split())[:48]
+        if len(" ".join(clean_message.split())) > 48:
+            auto_title = auto_title.rstrip() + "..."
+        conv = Conversation(employee_id=current_employee.id, title=auto_title or "Desktop Chat")
         db.add(conv)
         db.commit()
         db.refresh(conv)
@@ -197,6 +208,7 @@ async def chat_with_companion(
         sentiment_emotion=sentiment_res["primary_emotion"] if profile.consent_sentiment else None,
         sentiment_confidence=sentiment_res["confidence"] if profile.consent_sentiment else None,
     )
+    conv.updated_at = datetime.utcnow()
     current_employee.last_activity = conv.updated_at
     db.add(companion_msg)
     db.commit()

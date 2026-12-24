@@ -139,6 +139,8 @@ export const ReminderBubble: React.FC<ReminderBubbleProps> = ({ reminder, onClos
     setInputText('');
   };
 
+  const isEarlyAlert = reminder.alertStage === 'early';
+
   const formattedDueTime = new Date(reminder.dueTime).toLocaleTimeString([], {
     hour: '2-digit',
     minute: '2-digit',
@@ -160,7 +162,7 @@ export const ReminderBubble: React.FC<ReminderBubbleProps> = ({ reminder, onClos
             <Bell className="w-3.5 h-3.5" />
           </div>
           <span className="text-xs font-bold uppercase tracking-wider text-vcamp-text">
-            Due Reminder
+            {isEarlyAlert ? 'Upcoming Reminder (10m)' : 'Due Reminder'}
           </span>
           <span className={`text-[10px] px-1.5 py-0.5 rounded font-bold uppercase ${
             reminder.priority === 'high' 
@@ -259,44 +261,37 @@ export const ReminderBubble: React.FC<ReminderBubbleProps> = ({ reminder, onClos
         </form>
       ) : (
         <div className="space-y-2 mb-2">
-          <div className="grid grid-cols-2 gap-2">
+          <div className={`grid gap-2 ${isEarlyAlert ? 'grid-cols-1' : 'grid-cols-3'}`}>
             <button
               onClick={handleDone}
-              className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-vcamp-success font-bold text-xs transition-all"
+              className="flex items-center justify-center gap-1 py-2 px-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-vcamp-success font-bold text-xs transition-all"
             >
-              <Check className="w-4 h-4 stroke-[2.5]" />
+              <Check className="w-3.5 h-3.5 stroke-[2.5]" />
               <span>Done</span>
             </button>
 
-            <div className="relative">
-              <button
-                onClick={() => setShowSnoozeOptions(!showSnoozeOptions)}
-                className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-vcamp-secondary hover:bg-blue-100 border border-blue-200 text-vcamp-primary font-bold text-xs transition-all"
-              >
-                <Clock className="w-3.5 h-3.5" />
-                <span>Snooze</span>
-                <ChevronDown className="w-3 h-3 ml-0.5" />
-              </button>
-
-              {showSnoozeOptions && (
-                <div className="absolute right-0 bottom-full mb-1 w-full vcamp-card rounded-xl p-1 z-50 space-y-1">
-                  {[
-                    { label: '5 minutes', mins: 5 },
-                    { label: '15 minutes', mins: 15 },
-                    { label: '30 minutes', mins: 30 },
-                    { label: '1 hour', mins: 60 },
-                  ].map((s) => (
-                    <button
-                      key={s.mins}
-                      onClick={() => handleSnooze(s.mins)}
-                      className="w-full text-left px-2.5 py-1 rounded-lg hover:bg-vcamp-secondary text-vcamp-text text-xs font-medium"
-                    >
-                      {s.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            {!isEarlyAlert && (
+              <>
+                <button
+                  type="button"
+                  data-testid="snooze-5-btn"
+                  onClick={() => handleSnooze(5)}
+                  className="flex items-center justify-center gap-1 py-2 px-2 rounded-xl bg-vcamp-secondary hover:bg-blue-100 border border-blue-200 text-vcamp-primary font-bold text-xs transition-all"
+                >
+                  <Clock className="w-3 h-3" />
+                  <span>Snooze 5 min</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="snooze-10-btn"
+                  onClick={() => handleSnooze(10)}
+                  className="flex items-center justify-center gap-1 py-2 px-2 rounded-xl bg-vcamp-secondary hover:bg-blue-100 border border-blue-200 text-vcamp-primary font-bold text-xs transition-all"
+                >
+                  <Clock className="w-3 h-3" />
+                  <span>Snooze 10 min</span>
+                </button>
+              </>
+            )}
           </div>
 
           <div className="flex items-center justify-between text-[11px] pt-1 px-1">

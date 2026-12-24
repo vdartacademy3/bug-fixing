@@ -15,7 +15,7 @@ import {
   getSavedAIProvider,
   saveAIProvider,
 } from '../services/aiProviderService';
-import { X, Trash2, Cpu, Maximize2, Sparkles } from 'lucide-react';
+import { X, Trash2, Cpu, Maximize2, Sparkles, History, Plus } from 'lucide-react';
 
 interface ChatWindowProps {
   style?: React.CSSProperties;
@@ -37,9 +37,19 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ style, className, embedd
     characterLoadStatus,
     selectedCharacterId,
   } = useCompanionStore();
-  const { clearMessages } = useConversationStore();
+  const {
+    clearMessages,
+    conversationId,
+    savedConversations,
+    isHistoryLoading,
+    historyError,
+    loadConversationsFromBackend,
+    openConversation,
+    startNewConversation,
+  } = useConversationStore();
 
   const [showAiConfigModal, setShowAiConfigModal] = useState(false);
+  const [showHistoryPopover, setShowHistoryPopover] = useState(false);
   const [showActionsPanel, setShowActionsPanel] = useState(true);
   const [animState, setAnimState] = useState<AnimationControllerState>(() =>
     animationController.getState()
@@ -135,6 +145,25 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ style, className, embedd
 
           <button
             type="button"
+            onClick={() => {
+              const next = !showHistoryPopover;
+              setShowHistoryPopover(next);
+              if (next) void loadConversationsFromBackend();
+            }}
+            data-testid="chat-history-toggle"
+            aria-label="Conversation History"
+            className={`p-1.5 rounded-lg transition-colors ${
+              showHistoryPopover
+                ? 'bg-vcamp-primary text-white'
+                : 'hover:text-vcamp-primary hover:bg-vcamp-secondary'
+            }`}
+            title="Previous Conversations"
+          >
+            <History className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
             onClick={clearMessages}
             aria-label="Clear Conversation"
             className="p-1.5 hover:text-vcamp-error hover:bg-red-50 rounded-lg transition-colors"
@@ -156,6 +185,60 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({ style, className, embedd
           )}
         </div>
       </div>
+
+      {/* Previous Conversations Popover */}
+      {showHistoryPopover && (
+        <div
+          data-testid="chat-history-panel"
+          className="p-2.5 bg-slate-50 border-b border-vcamp-border space-y-1.5 shrink-0 max-h-[168px] overflow-y-auto"
+        >
+          <div className="flex items-center justify-between text-[10px] font-semibold text-vcamp-muted px-0.5">
+            <span>SAVED CONVERSATIONS</span>
+            <button
+              type="button"
+              onClick={() => {
+                startNewConversation();
+                setShowHistoryPopover(false);
+              }}
+              className="flex items-center gap-0.5 text-[10px] text-vcamp-primary hover:underline font-semibold"
+            >
+              <Plus className="w-3 h-3" /> New Chat
+            </button>
+          </div>
+          {historyError && (
+            <p className="text-[10px] text-vcamp-error px-1">{historyError}</p>
+          )}
+          {isHistoryLoading && savedConversations.length === 0 ? (
+            <p className="text-[10px] text-vcamp-muted px-1 py-1">Loading conversations...</p>
+          ) : savedConversations.length === 0 ? (
+            <p className="text-[10px] text-vcamp-muted px-1 py-1">No saved conversations yet.</p>
+          ) : (
+            <div className="space-y-1">
+              {savedConversations.slice(0, 15).map((conv) => (
+                <button
+                  key={conv.id}
+                  type="button"
+                  data-testid={`history-conv-${conv.id}`}
+                  onClick={() => {
+                    void openConversation(conv.id);
+                    setShowHistoryPopover(false);
+                  }}
+                  className={`w-full text-left px-2 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 transition-colors ${
+                    conv.id === conversationId
+                      ? 'bg-vcamp-secondary border-vcamp-primary text-vcamp-primary font-semibold'
+                      : 'bg-white border-vcamp-border text-vcamp-text hover:bg-slate-100'
+                  }`}
+                >
+                  <span className="truncate">{conv.title}</span>
+                  <span className="text-[9px] text-vcamp-muted shrink-0">
+                    {conv.messageCount > 0 ? `${conv.messageCount}m` : ''}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Backend-Managed AI Mode Popover */}
       {showAiConfigModal && (

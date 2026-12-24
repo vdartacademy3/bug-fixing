@@ -20,6 +20,7 @@ from .services.question_service import question_service
 from .services.team_schedule_service import team_schedule_service
 from .services.ai.ai_health import check_custom_ai_health
 from .services.ai.custom_model_client import custom_model_client
+from .services.reminder_scheduler import reminder_scheduler
 
 from .routers import (
     auth,
@@ -127,10 +128,12 @@ def init_db():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    await reminder_scheduler.start()
     logger.info("VCamp Backend initialized (data_dir=%s)", settings.DATA_DIR)
     try:
         yield
     finally:
+        await reminder_scheduler.stop()
         await custom_model_client.aclose()
         await rate_limiter.aclose()
         logger.info("VCamp Backend shutting down.")

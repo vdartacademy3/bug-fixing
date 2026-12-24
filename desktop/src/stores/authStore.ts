@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { apiClient } from '../services/apiClient';
 import { reminderService } from '../services/reminderService';
 import { useCompanionStore } from './companionStore';
+import { useConversationStore } from './conversationStore';
 
 export interface EmployeeUser {
   id: number;
@@ -42,6 +43,7 @@ export const useAuthStore = create<AuthStore>((set) => {
     boundUnauthorizedListener = true;
     window.addEventListener('vcamp:auth-unauthorized', () => {
       apiClient.setToken(null);
+      useConversationStore.getState().resetOnLogout();
       set({
         isAuthenticated: false,
         employee: null,
@@ -84,6 +86,7 @@ export const useAuthStore = create<AuthStore>((set) => {
         });
         void useCompanionStore.getState().syncFromBackendProfile();
         void reminderService.syncFromBackend();
+        void useConversationStore.getState().loadConversationsFromBackend();
         return true;
       } catch (err: any) {
         set({
@@ -118,6 +121,7 @@ export const useAuthStore = create<AuthStore>((set) => {
         });
         void useCompanionStore.getState().syncFromBackendProfile();
         void reminderService.syncFromBackend();
+        void useConversationStore.getState().loadConversationsFromBackend();
         return true;
       } catch (err: any) {
         set({ isLoading: false, error: err.message || 'Registration failed' });
@@ -157,6 +161,7 @@ export const useAuthStore = create<AuthStore>((set) => {
         } catch {}
       }
       apiClient.setToken(null);
+      useConversationStore.getState().resetOnLogout();
       set({
         isAuthenticated: false,
         employee: null,
@@ -189,12 +194,14 @@ export const useAuthStore = create<AuthStore>((set) => {
         });
         void useCompanionStore.getState().syncFromBackendProfile();
         void reminderService.syncFromBackend();
+        void useConversationStore.getState().loadConversationsFromBackend();
         return true;
       } catch (err: any) {
         const msg = String(err?.message || '');
         const isNetworkDrop = /network|timed out|unable to reach/i.test(msg);
         if (!isNetworkDrop) {
           apiClient.setToken(null);
+      useConversationStore.getState().resetOnLogout();
         }
         set({
           isAuthenticated: false,

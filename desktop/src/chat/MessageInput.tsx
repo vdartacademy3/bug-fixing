@@ -15,7 +15,7 @@ import {
 } from '../services/sentimentAdaptation';
 import { LocalSpeechCaptureService } from '../services/transcriptionService';
 import { speechService } from '../services/speechService';
-import { reminderService } from '../services/reminderService';
+import { formatReminderIST, reminderService } from '../services/reminderService';
 import { moodTimelineService } from '../services/moodTimelineService';
 import { userProfileService } from '../services/userProfileService';
 import { questionEngineService } from '../services/questionEngineService';
@@ -43,7 +43,7 @@ export const MessageInput: React.FC = () => {
     return () => window.clearTimeout(id);
   }, [cooldownSeconds]);
 
-  const { addMessage, messages, setIsLoading, setError, isLoading } = useConversationStore();
+  const { addMessage, messages, conversationId, setConversationId, setIsLoading, setError, isLoading } = useConversationStore();
   const {
     setState,
     setSentiment,
@@ -96,30 +96,6 @@ export const MessageInput: React.FC = () => {
       applySentimentAdaptation(textToSend, localSentiment.sentiment);
     }
 
-    const parsedReminder = reminderService.parseReminderRequest(textToSend);
-    if (parsedReminder) {
-      if (parsedReminder.status === 'missing_details' || parsedReminder.status === 'invalid_date') {
-        setStatusMessage(parsedReminder.message);
-      } else if (parsedReminder.status === 'ok') {
-        try {
-          const createdReminder = await reminderService.createReminder({
-            title: parsedReminder.title,
-            dueTime: parsedReminder.dueTime,
-            priority: parsedReminder.priority,
-          });
-          const dueLabel = new Date(createdReminder.dueTime).toLocaleString([], {
-            month: 'short',
-            day: 'numeric',
-            hour: '2-digit',
-            minute: '2-digit',
-          });
-          setStatusMessage(`Reminder scheduled: "${createdReminder.title}" at ${dueLabel}`);
-        } catch (remErr: any) {
-          setStatusMessage(remErr?.message || 'Unable to schedule reminder.');
-        }
-      }
-    }
-
     const userMsg = addMessage({
       role: 'user',
       content: textToSend,
@@ -127,6 +103,126 @@ export const MessageInput: React.FC = () => {
       sentiment: consentSentiment ? localSentiment.sentiment : undefined,
       sentimentConfidence: consentSentiment ? localSentiment.confidence : undefined,
     });
+
+    // 1. Handle explicit reminder management commands ("show my reminders", "cancel ... reminder", "mark ... completed")
+    const lowerCmd = textToSend.toLowerCase();
+    const isListRemindersCmd =
+      /\b(show|list|view|what|en|my)\b.*\breminders?\b/i.test(lowerCmd) &&
+      !/\bremind\s+me\b/i.test(lowerCmd) &&
+      !/\b(cancel|delete|remove|complete|completed|done)\b/i.test(lowerCmd);
+    const isCancelReminderCmd =
+      /\b(cancel|delete|remove)\b.*\breminder\b/i.test(lowerCmd) && !/\bremind\s+me\b/i.test(lowerCmd);
+    const isCompleteReminderCmd =
+      /\b(mark|complete|completed|done|finish)\b.*\breminder\b/i.test(lowerCmd) && !/\bremind\s+me\b/i.test(lowerCmd);
+
+    if (isListRemindersCmd || isCancelReminderCmd || isCompleteReminderCmd) {
+      setIsLoading(true);
+      setState('thinking');
+      try {
+        await reminderService.syncFromBackend();
+        const activeList = reminderService
+          .getReminders()
+          .filter((r) => r.status === 'pending' || r.status === 'snoozed');
+
+        let replyText = '';
+        if (isListRemindersCmd) {
+          if (activeList.length === 0) {
+            replyText = 'You have no pending reminders right now.';
+          } else {
+            const lines = activeList.slice(0, 8).map((r, i) =>
+              `${i + 1}. ${r.title} — ${formatReminderIST(r.dueTime)} (notify at ${formatReminderIST(r.notifyAt || r.dueTime)})`
+            );
+            replyText = `Here are your pending reminders:\n${lines.join('\n')}`;
+          }
+        } else {
+          const keyword = lowerCmd
+            .replace(/\b(cancel|delete|remove|mark|complete|completed|done|finish|my|the|as|reminder|please)\b/gi, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const match =
+            activeList.find((r) => keyword && r.title.toLowerCase().includes(keyword)) ||
+            (activeList.length === 1 ? activeList[0] : undefined);
+          if (!match) {
+            replyText =
+              activeList.length === 0
+                ? 'You have no pending reminders to update.'
+                : `Could not find a matching reminder${keyword ? ` for "${keyword}"` : ''}. Please specify the reminder title.`;
+          } else if (isCancelReminderCmd) {
+            reminderService.cancelReminder(match.id);
+            replyText = `Cancelled your reminder "${match.title}".`;
+          } else {
+            reminderService.completeReminder(match.id);
+            replyText = `Marked your reminder "${match.title}" as completed.`;
+          }
+        }
+        addMessage({
+          role: 'assistant',
+          content: replyText,
+          language: detectLanguage(textToSend),
+          sentiment: 'neutral',
+        });
+      } catch (err: any) {
+        addMessage({
+          role: 'assistant',
+          content: err?.message || 'Unable to access reminders right now.',
+          language: 'en',
+          sentiment: 'neutral',
+        });
+      } finally {
+        setIsLoading(false);
+        setState('idle');
+      }
+      return;
+    }
+
+    // 2. Handle "REMIND ME" requests directly against DB & 2-minute early scheduler
+    const parsedReminder = reminderService.parseReminderRequest(textToSend);
+    if (parsedReminder) {
+      if (parsedReminder.status === 'missing_details' || parsedReminder.status === 'invalid_date') {
+        setStatusMessage(parsedReminder.message);
+        addMessage({
+          role: 'assistant',
+          content: parsedReminder.message,
+          language: detectLanguage(textToSend),
+          sentiment: 'neutral',
+        });
+        return;
+      }
+      if (parsedReminder.status === 'ok') {
+        setIsLoading(true);
+        setState('thinking');
+        try {
+          const createdReminder = await reminderService.createReminder({
+            title: parsedReminder.title,
+            dueTime: parsedReminder.dueTime,
+            priority: parsedReminder.priority,
+            recurring: parsedReminder.recurring,
+          });
+          const dueLabel = formatReminderIST(createdReminder.dueTime);
+          const notifyLabel = formatReminderIST(createdReminder.notifyAt || createdReminder.dueTime);
+          setStatusMessage(`Reminder scheduled: "${createdReminder.title}" at ${dueLabel}`);
+          addMessage({
+            role: 'assistant',
+            content: `Your reminder "${createdReminder.title}" has been saved for ${dueLabel}. I'll notify you at ${notifyLabel}.`,
+            language: detectLanguage(textToSend),
+            sentiment: 'happy',
+          });
+        } catch (remErr: any) {
+          const errText = remErr?.message || 'Unable to save reminder to database.';
+          setStatusMessage(errText);
+          addMessage({
+            role: 'assistant',
+            content: errText,
+            language: 'en',
+            sentiment: 'neutral',
+          });
+        } finally {
+          setIsLoading(false);
+          setState('idle');
+        }
+        return;
+      }
+    }
 
     const chatIntent = detectChatAnimationIntent(textToSend);
     if (chatIntent) {
@@ -145,10 +241,18 @@ export const MessageInput: React.FC = () => {
       if (!apiClient.isLocalSession()) {
         try {
           const chatRes = await apiClient.post('/conversations/chat', {
+            conversation_id: conversationId ?? undefined,
             message: textToSend,
             ai_provider: getSavedAIProvider(),
             ai_model: aiModel,
           });
+          if (typeof chatRes.conversation_id === 'number') {
+            const isNewConv = conversationId !== chatRes.conversation_id;
+            setConversationId(chatRes.conversation_id);
+            if (isNewConv) {
+              void useConversationStore.getState().loadConversationsFromBackend();
+            }
+          }
           replyContent = chatRes.companion_message?.text || '';
           const lang = chatRes.companion_message?.language;
           replyLanguage = lang === 'ta' || lang === 'tanglish' ? lang : 'en';

@@ -202,3 +202,26 @@ def run_migrations(engine: Engine) -> None:
                 )
             )
             logger.info("Applied database migration v9: reminders_priority_column_v11")
+
+        if 10 not in applied:
+            _add_column_if_missing(conn, "reminders", "notify_at", "DATETIME")
+            _add_column_if_missing(conn, "reminders", "notification_status", "VARCHAR(30) DEFAULT 'scheduled'")
+            _add_column_if_missing(conn, "reminders", "is_read", "BOOLEAN DEFAULT 0")
+            _add_column_if_missing(conn, "reminders", "recurring", "VARCHAR(20) DEFAULT 'none'")
+            _add_column_if_missing(conn, "reminders", "completed_at", "DATETIME")
+            conn.execute(
+                text(
+                    "INSERT INTO schema_migrations (version, name) VALUES (10, 'reminders_notification_fields_v12')"
+                )
+            )
+            logger.info("Applied database migration v10: reminders_notification_fields_v12")
+
+        if 11 not in applied:
+            _add_column_if_missing(conn, "reminders", "early_notify_at", "DATETIME")
+            _add_column_if_missing(conn, "reminders", "early_alert_status", "VARCHAR(30) DEFAULT 'none'")
+            conn.execute(
+                text(
+                    "INSERT INTO schema_migrations (version, name) VALUES (11, 'reminders_early_alert_fields_v13')"
+                )
+            )
+            logger.info("Applied database migration v11: reminders_early_alert_fields_v13")

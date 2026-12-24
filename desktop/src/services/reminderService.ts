@@ -12,9 +12,16 @@ export interface ReminderItem {
   title: string;
   description?: string;
   dueTime: string; // ISO 8601 string
+  earlyNotifyAt?: string; // ISO 8601 string (10 minutes before dueTime when >=30m away)
+  notifyAt?: string; // ISO 8601 string (2 minutes before dueTime when >2m away)
   priority: 'low' | 'medium' | 'high';
   recurring: 'none' | 'daily' | 'weekly';
-  status: 'pending' | 'completed' | 'snoozed' | 'dismissed';
+  status: 'pending' | 'completed' | 'snoozed' | 'cancelled' | 'dismissed';
+  earlyAlertStatus?: 'none' | 'scheduled' | 'triggered' | 'skipped' | 'cancelled';
+  notificationStatus?: 'scheduled' | 'triggered' | 'cancelled' | 'failed';
+  alertStage?: 'early' | 'final';
+  isRead?: boolean;
+  completedAt?: string;
   createdAt: string;
   snoozedUntil?: string;
   isOverdue?: boolean;
@@ -27,9 +34,16 @@ export interface BackendReminderDto {
   title: string;
   description?: string | null;
   due_time: string;
+  early_notify_at?: string | null;
+  notify_at?: string | null;
   status: string;
+  early_alert_status?: string;
+  notification_status?: string;
+  is_read?: boolean;
   priority: string;
+  recurring?: string;
   snooze_count: number;
+  completed_at?: string | null;
   created_at: string;
   updated_at: string;
   is_completed?: boolean;
@@ -40,7 +54,10 @@ export type ParsedReminderResult =
       status: 'ok';
       title: string;
       dueTime: Date;
+      earlyNotifyAt?: Date;
+      notifyAt: Date;
       priority: 'low' | 'medium' | 'high';
+      recurring: 'none' | 'daily' | 'weekly';
     }
   | {
       status: 'missing_details';
@@ -119,6 +136,50 @@ function buildValidDate(year: number, monthIndex: number, day: number, hours: nu
   return d;
 }
 
+export function computeNotifyAtDate(dueDate: Date, nowMs: number = Date.now()): Date {
+  const deltaMs = dueDate.getTime() - nowMs;
+  if (deltaMs > (2 * 60 + 5) * 1000) {
+    return new Date(Math.max(nowMs, dueDate.getTime() - 2 * 60 * 1000));
+  }
+  return new Date(Math.max(nowMs, dueDate.getTime()));
+}
+
+export function formatReminderLocal(isoOrDate: string | Date): string {
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  try {
+    return d.toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return d.toLocaleString();
+  }
+}
+
+export const formatReminderIST = formatReminderLocal;
+
+export function computeAlertSchedule(
+  dueDate: Date,
+  nowMs: number = Date.now()
+): { earlyNotifyAt?: Date; earlyAlertStatus: 'none' | 'scheduled'; notifyAt: Date } {
+  const deltaMs = dueDate.getTime() - nowMs;
+  const notifyAt = computeNotifyAtDate(dueDate, nowMs);
+  if (deltaMs >= 30 * 60 * 1000) {
+    return {
+      earlyNotifyAt: new Date(Math.max(nowMs, dueDate.getTime() - 10 * 60 * 1000)),
+      earlyAlertStatus: 'scheduled',
+      notifyAt,
+    };
+  }
+  return {
+    earlyNotifyAt: undefined,
+    earlyAlertStatus: 'none',
+    notifyAt,
+  };
+}
+
 function cleanReminderTitle(raw: string, phrasesToStrip: string[]): string {
   let title = raw;
   for (const phrase of phrasesToStrip) {
@@ -127,15 +188,24 @@ function cleanReminderTitle(raw: string, phrasesToStrip: string[]): string {
     }
   }
   title = title
-    .replace(/\b(please|can you|could you|hey vcamp|vcamp)\b/gi, ' ')
-    .replace(/\b(set|create|add|schedule|make)\s+(a\s+|an\s+|me\s+a\s+)?reminder(\s+(for|to|about))?\b/gi, ' ')
-    .replace(/\bremind(\s+me)?(\s+(to|about|for))?\b/gi, ' ')
+    .replace(/\b(please|can you|could you|i need you to|hey vcamp|vcamp|enaku|enakku)\b/gi, ' ')
+    .replace(/\b(set|create|add|schedule|make)\s+(a\s+|an\s+|me\s+a\s+)?(?:remind\s+me|reminder|remainder|remider|remaind)\b/gi, ' ')
+    .replace(/\b(remind\s+me|remaind\s+me|remind\s+pannu(?:nga)?|nyabagam\s+paduthu(?:nga)?)\b/gi, ' ')
+    .replace(/\b(every\s+day|everyday|daily|every\s+week|weekly)\b/gi, ' ')
     .replace(/\b(urgent|important|asap|critical|low priority)\b/gi, ' ')
+    .replace(/\b(panna|pannunga|pannu|iruku|irukku|la|ku)\b/gi, ' ')
     .replace(/^\s*(to|for|about|on|at)\s+/i, '')
     .replace(/\s+(to|for|about|on|at)\s*$/i, '')
+    .replace(/\bmy\s+/gi, '')
+    .replace(/^(?:the|a|an)\s+/i, '')
+    .replace(/[?.!]+$/g, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
-  return title;
+
+  if (!title || /^(something|anything|it|that|this|stuff|things)$/i.test(title)) {
+    return '';
+  }
+  return title.charAt(0).toUpperCase() + title.slice(1);
 }
 
 class ReminderService {
@@ -161,6 +231,13 @@ class ReminderService {
     this.load();
     void this.hydrateFromDesktopStorage();
     this.startBackgroundCheck();
+    if (typeof window !== 'undefined') {
+      setInterval(() => {
+        if (apiClient.getToken() && !apiClient.isLocalSession()) {
+          void this.syncFromBackend();
+        }
+      }, 15000);
+    }
   }
 
   private getCurrentScopeUserId(): string {
@@ -264,15 +341,38 @@ class ReminderService {
   private mapBackendDto(dto: BackendReminderDto, userId: string): ReminderItem {
     const statusClean = (dto.status || 'pending').toLowerCase();
     const status: ReminderItem['status'] =
-      statusClean === 'completed' || statusClean === 'snoozed' || statusClean === 'dismissed'
+      statusClean === 'completed' || statusClean === 'snoozed' || statusClean === 'cancelled' || statusClean === 'dismissed'
         ? statusClean
         : 'pending';
     const prioClean = (dto.priority || 'medium').toLowerCase();
     const priority: ReminderItem['priority'] =
       prioClean === 'high' || prioClean === 'low' ? prioClean : 'medium';
+    const recClean = (dto.recurring || 'none').toLowerCase();
+    const recurring: ReminderItem['recurring'] =
+      recClean === 'daily' || recClean === 'weekly' ? recClean : 'none';
+    const earlyClean = (dto.early_alert_status || 'none').toLowerCase();
+    const earlyAlertStatus: ReminderItem['earlyAlertStatus'] =
+      earlyClean === 'scheduled' || earlyClean === 'triggered' || earlyClean === 'skipped' || earlyClean === 'cancelled'
+        ? earlyClean
+        : 'none';
+    const notifClean = (dto.notification_status || 'scheduled').toLowerCase();
+    const notificationStatus: ReminderItem['notificationStatus'] =
+      notifClean === 'triggered' || notifClean === 'cancelled' || notifClean === 'failed'
+        ? notifClean
+        : 'scheduled';
 
     const existing = this.reminders.find((r) => r.backendId === dto.id);
-    const dueMs = new Date(dto.due_time).getTime();
+    const dueDate = new Date(dto.due_time);
+    const notifyAtIso = dto.notify_at
+      ? new Date(dto.notify_at).toISOString()
+      : computeNotifyAtDate(dueDate).toISOString();
+    const earlyNotifyAtIso = dto.early_notify_at ? new Date(dto.early_notify_at).toISOString() : undefined;
+    const alertStage: 'early' | 'final' | undefined =
+      notificationStatus === 'triggered'
+        ? 'final'
+        : earlyAlertStatus === 'triggered'
+        ? 'early'
+        : existing?.alertStage;
 
     return {
       id: existing?.id || `rem_db_${dto.id}`,
@@ -280,12 +380,19 @@ class ReminderService {
       userId,
       title: dto.title,
       description: dto.description || undefined,
-      dueTime: new Date(dto.due_time).toISOString(),
+      dueTime: dueDate.toISOString(),
+      earlyNotifyAt: earlyNotifyAtIso,
+      notifyAt: notifyAtIso,
       priority,
-      recurring: existing?.recurring || 'none',
+      recurring,
       status,
+      earlyAlertStatus,
+      notificationStatus,
+      alertStage,
+      isRead: Boolean(dto.is_read),
+      completedAt: dto.completed_at ? new Date(dto.completed_at).toISOString() : undefined,
       createdAt: dto.created_at ? new Date(dto.created_at).toISOString() : new Date().toISOString(),
-      isOverdue: existing?.isOverdue || ((status === 'pending' || status === 'snoozed') && dueMs < Date.now()),
+      isOverdue: existing?.isOverdue || ((status === 'pending' || status === 'snoozed') && dueDate.getTime() < Date.now()),
     };
   }
 
@@ -368,7 +475,12 @@ class ReminderService {
     }
 
     const isoDue = dueDate.toISOString();
+    const schedule = computeAlertSchedule(dueDate);
+    let isoEarly = schedule.earlyNotifyAt?.toISOString();
+    let earlyStatus: ReminderItem['earlyAlertStatus'] = schedule.earlyAlertStatus;
+    let isoNotify = schedule.notifyAt.toISOString();
     const priority = data.priority || 'medium';
+    const recurring = data.recurring || 'none';
     let backendId: number | undefined;
 
     const token = apiClient.getToken();
@@ -378,8 +490,18 @@ class ReminderService {
         description: data.description?.trim() || undefined,
         due_time: isoDue,
         priority,
+        recurring,
       });
       backendId = created.id;
+      if (created.notify_at) {
+        isoNotify = new Date(created.notify_at).toISOString();
+      }
+      if (created.early_notify_at) {
+        isoEarly = new Date(created.early_notify_at).toISOString();
+      }
+      if (created.early_alert_status === 'scheduled' || created.early_alert_status === 'none') {
+        earlyStatus = created.early_alert_status;
+      }
     }
 
     const reminder: ReminderItem = {
@@ -389,9 +511,14 @@ class ReminderService {
       title: cleanTitle,
       description: data.description?.trim(),
       dueTime: isoDue,
+      earlyNotifyAt: isoEarly,
+      notifyAt: isoNotify,
       priority,
-      recurring: data.recurring || 'none',
+      recurring,
       status: 'pending',
+      earlyAlertStatus: earlyStatus,
+      notificationStatus: 'scheduled',
+      isRead: false,
       createdAt: new Date().toISOString(),
     };
 
@@ -430,13 +557,56 @@ class ReminderService {
   }
 
   public parseReminderRequest(input: string): ParsedReminderResult | null {
-    const text = input.trim();
-    if (!text) return null;
+    const rawText = input.trim();
+    if (!rawText) return null;
 
-    const hasReminderIntent =
-      /\b(remind(\s+me)?|set\s+(a\s+|an\s+|me\s+a\s+)?reminder|create\s+(a\s+)?reminder|add\s+(a\s+)?reminder|schedule\s+(a\s+)?reminder|don'?t\s+forget\s+to)\b/i.test(
-        text
-      );
+    // Normalize English number words, common typos ("remainder", "n 2 mins", "mints") & Tanglish expressions
+    const text = rawText
+      .replace(/\b(remainder|remider|remaind)\b/gi, 'reminder')
+      .replace(/\b(?:n|in)\s+(-?\d+)\s*(?:mints?|mins?|minutes?|secs?|seconds?|hrs?|hours?|days?)\b/gi, (m, n) => {
+        const unit = /sec/i.test(m) ? 'seconds' : /hr|hour/i.test(m) ? 'hours' : /day/i.test(m) ? 'days' : 'minutes';
+        return `in ${n} ${unit}`;
+      })
+      .replace(/\b(one|oru)\b/gi, '1')
+      .replace(/\b(two|rendu)\b/gi, '2')
+      .replace(/\b(three|moonu)\b/gi, '3')
+      .replace(/\b(four|naalu)\b/gi, '4')
+      .replace(/\b(five|anju)\b/gi, '5')
+      .replace(/\b(ten|pathu)\b/gi, '10')
+      .replace(/\b(fifteen|padhinanju)\b/gi, '15')
+      .replace(/\b(thirty|muppathu)\b/gi, '30')
+      .replace(/\b(\d+)\s*(?:mins?|minutes?|secs?|seconds?|hrs?|hours?)\s*(?:kalichu|kazhichu)\b/gi, (_, n) => {
+        const unit = /sec/i.test(_) ? 'seconds' : /hr|hour/i.test(_) ? 'hours' : 'minutes';
+        return `in ${n} ${unit}`;
+      })
+      .replace(/\b(\d+)\s*(?:nimishathula|nimishathil|nimisham|nimishangal)\b/gi, 'in $1 minutes')
+      .replace(/\b(\d+)\s*(?:mani\s+nerathula|mani\s+neram)\b/gi, 'in $1 hours')
+      .replace(/\b(\d+)\s*(?:secondla|seconds?)\b/gi, 'in $1 seconds')
+      .replace(/\b(?:naalaiku|naalaikku|nalaiku|naliku)\b/gi, 'tomorrow')
+      .replace(/\b(?:innaiku|innaikku|inniku|inaiku)\b/gi, 'today')
+      .replace(/\b(?:kaalaila|kalaila)\b/gi, 'morning')
+      .replace(/\b(?:saayangaalam|sayangalam)\b/gi, 'evening')
+      .replace(/\b(?:raathiri|rathiri)\b/gi, 'night')
+      .replace(/\b(?:morning)\s+(\d{1,2})(?::(\d{2}))?\s*(?:manikku|mani\s*ku|mani)?\b/gi, (_, h, m) => `at ${h}${m ? ':' + m : ''} am`)
+      .replace(/\b(?:evening|night)\s+(\d{1,2})(?::(\d{2}))?\s*(?:manikku|mani\s*ku|mani)?\b/gi, (_, h, m) => `at ${h}${m ? ':' + m : ''} pm`)
+      .replace(/\b(\d{1,2})(?::(\d{2}))?\s*(?:manikku|mani\s*ku|mani)\b/gi, (_, h, m) => `at ${h}${m ? ':' + m : ''}`)
+      .replace(/\b(remind\s+pannu(?:nga)?|nyabagam\s+paduthu(?:nga)?|reminder\s+podu(?:nga)?)\b/gi, 'remind me');
+
+    const isMetaQuestion = /\b(how does|what does|meaning of|phrase|word)\b.*\bremind\s+me\b/i.test(text);
+    const hasRemindMeKeyword =
+      /\bremind\s+me\b/i.test(text) ||
+      /\b(set|create|add|schedule|make)\s+(a\s+|an\s+|me\s+a\s+)?reminder\b/i.test(text);
+    const hasReminderIntent = !isMetaQuestion && hasRemindMeKeyword;
+    if (!hasReminderIntent) {
+      return null;
+    }
+
+    let recurring: 'none' | 'daily' | 'weekly' = 'none';
+    if (/\b(every\s+day|everyday|daily)\b/i.test(text)) {
+      recurring = 'daily';
+    } else if (/\b(every\s+week|weekly)\b/i.test(text)) {
+      recurring = 'weekly';
+    }
 
     let priority: 'low' | 'medium' | 'high' = 'medium';
     if (/\b(urgent|important|asap|critical)\b/i.test(text)) {
@@ -554,12 +724,13 @@ class ReminderService {
       }
     }
 
-    // Pattern 4: "tomorrow" (with optional time)
+    // Pattern 4: "tomorrow" (with optional time or time-of-day)
     if (!targetDate && /\btomorrow\b/i.test(text)) {
       const candidate = new Date();
       candidate.setDate(candidate.getDate() + 1);
       let hours = 9;
       let mins = 0;
+      const todMatch = text.match(/\b(morning|afternoon|evening|night)\b/i);
       if (timeMatch) {
         const parsedTime = parseTimeParts(timeMatch[1], timeMatch[2], timeMatch[3]);
         if (!parsedTime) {
@@ -568,6 +739,10 @@ class ReminderService {
         hours = parsedTime.hours;
         mins = parsedTime.mins;
         strippedPhrases.push(timeMatch[0]);
+      } else if (todMatch) {
+        const tod = todMatch[1].toLowerCase();
+        hours = tod === 'morning' ? 9 : tod === 'afternoon' ? 14 : tod === 'evening' ? 18 : 20;
+        strippedPhrases.push(todMatch[0]);
       }
       candidate.setHours(hours, mins, 0, 0);
       targetDate = candidate;
@@ -602,7 +777,7 @@ class ReminderService {
       }
     }
 
-    // Pattern 6: "today at <time>" or standalone "at <time>"
+    // Pattern 6: "today at <time>" or standalone "at <time>" or time-of-day ("morning", "evening", "night") or recurring ("every day")
     if (!targetDate && timeMatch) {
       const parsedTime = parseTimeParts(timeMatch[1], timeMatch[2], timeMatch[3]);
       if (!parsedTime) {
@@ -622,19 +797,36 @@ class ReminderService {
       if (explicitToday) strippedPhrases.push('today');
     }
 
+    // Pattern 7: time-of-day ("morning", "afternoon", "evening", "night") or recurring ("every day") without explicit clock digits
     if (!targetDate) {
-      if (hasReminderIntent) {
-        return {
-          status: 'missing_details',
-          missing: 'time',
-          message: 'Please include when you want to be reminded (e.g. "in 15 minutes", "at 4:30 pm", or "tomorrow at 9am").',
-        };
+      const todMatch = text.match(/\b(morning|afternoon|evening|night)\b/i);
+      if (todMatch) {
+        const tod = todMatch[1].toLowerCase();
+        const candidate = new Date();
+        const hour = tod === 'morning' ? 9 : tod === 'afternoon' ? 14 : tod === 'evening' ? 18 : 20;
+        candidate.setHours(hour, 0, 0, 0);
+        if (candidate.getTime() <= Date.now() || /\btomorrow\b/i.test(text)) {
+          candidate.setDate(candidate.getDate() + 1);
+        }
+        targetDate = candidate;
+        strippedPhrases.push(todMatch[0]);
+        if (/\btoday\b/i.test(text)) strippedPhrases.push('today');
+      } else if (recurring !== 'none') {
+        const candidate = new Date();
+        candidate.setHours(9, 0, 0, 0);
+        if (candidate.getTime() <= Date.now()) {
+          candidate.setDate(candidate.getDate() + 1);
+        }
+        targetDate = candidate;
       }
-      return null;
     }
 
-    if (!hasReminderIntent) {
-      return null;
+    if (!targetDate) {
+      return {
+        status: 'missing_details',
+        missing: 'time',
+        message: 'When should I remind you?',
+      };
     }
 
     const title = cleanReminderTitle(text, strippedPhrases);
@@ -642,15 +834,19 @@ class ReminderService {
       return {
         status: 'missing_details',
         missing: 'title',
-        message: 'Please include what you want to be reminded about (e.g. "remind me at 4:30 pm to submit standup").',
+        message: 'What should I remind you about?',
       };
     }
 
+    const schedule = computeAlertSchedule(targetDate);
     return {
       status: 'ok',
       title,
       dueTime: targetDate,
+      earlyNotifyAt: schedule.earlyNotifyAt,
+      notifyAt: schedule.notifyAt,
       priority,
+      recurring,
     };
   }
 
@@ -696,6 +892,9 @@ class ReminderService {
       this.syncUpdateToBackend(rem, { due_time: rem.dueTime, status: 'pending', is_completed: false });
     } else {
       rem.status = 'completed';
+      rem.completedAt = new Date().toISOString();
+      rem.notificationStatus = 'triggered';
+      rem.isRead = true;
       rem.isOverdue = false;
       this.syncUpdateToBackend(rem, { status: 'completed', is_completed: true });
     }
@@ -720,6 +919,12 @@ class ReminderService {
     rem.status = 'snoozed';
     rem.snoozedUntil = snoozeUntil;
     rem.dueTime = snoozeUntil;
+    rem.notifyAt = snoozeUntil;
+    rem.earlyNotifyAt = undefined;
+    rem.earlyAlertStatus = 'none';
+    rem.notificationStatus = 'scheduled';
+    rem.alertStage = 'final';
+    rem.isRead = false;
     rem.isOverdue = false;
     this.syncUpdateToBackend(rem, { snooze_minutes: minutes });
     this.save();
@@ -757,6 +962,43 @@ class ReminderService {
     if (this.currentActiveAlert?.id === id) {
       this.processNextAlert();
     }
+  }
+
+  public markAsRead(id: string) {
+    const rem = this.reminders.find((r) => r.id === id);
+    if (!rem) return;
+    rem.isRead = true;
+    if (rem.backendId && apiClient.getToken() && !apiClient.isLocalSession()) {
+      void apiClient.put(`/reminders/${rem.backendId}/read`, {}).catch(() => {});
+    }
+    this.save();
+  }
+
+  public cancelReminder(id: string) {
+    const rem = this.reminders.find((r) => r.id === id);
+    if (!rem) return;
+    rem.status = 'cancelled';
+    rem.notificationStatus = 'cancelled';
+    rem.isRead = true;
+    rem.isOverdue = false;
+    if (rem.backendId && apiClient.getToken() && !apiClient.isLocalSession()) {
+      void apiClient.put(`/reminders/${rem.backendId}/cancel`, {}).catch(() => {});
+    }
+    this.save();
+
+    if (this.currentActiveAlert?.id === id) {
+      this.processNextAlert();
+    }
+  }
+
+  public getUnreadCount(userId?: string): number {
+    return this.getReminders(userId).filter(
+      (r) =>
+        (r.notificationStatus === 'triggered' || r.earlyAlertStatus === 'triggered') &&
+        !r.isRead &&
+        r.status !== 'cancelled' &&
+        r.status !== 'completed'
+    ).length;
   }
 
   public dismissReminder(id: string) {
@@ -976,12 +1218,33 @@ class ReminderService {
       const now = Date.now();
       this.reminders.forEach((r) => {
         if (r.status === 'pending' || r.status === 'snoozed') {
-          const due = new Date(r.dueTime).getTime();
-          // Trigger when dueTime <= now
-          if (due <= now && !r.isOverdue) {
-            r.isOverdue = true;
+          if (r.notificationStatus === 'cancelled') return;
+
+          const notifyMs = new Date(r.notifyAt || r.dueTime).getTime();
+          if (r.notificationStatus !== 'triggered' && notifyMs <= now) {
+            r.notificationStatus = 'triggered';
+            if (r.earlyAlertStatus === 'scheduled') {
+              r.earlyAlertStatus = 'skipped';
+            }
+            r.alertStage = 'final';
+            r.isRead = false;
+            if (new Date(r.dueTime).getTime() <= now) {
+              r.isOverdue = true;
+            }
             this.triggerReminderAlert(r);
             this.save();
+            return;
+          }
+
+          if (r.earlyAlertStatus === 'scheduled' && r.earlyNotifyAt) {
+            const earlyMs = new Date(r.earlyNotifyAt).getTime();
+            if (earlyMs <= now && r.notificationStatus !== 'triggered') {
+              r.earlyAlertStatus = 'triggered';
+              r.alertStage = 'early';
+              r.isRead = false;
+              this.triggerReminderAlert(r);
+              this.save();
+            }
           }
         }
       });

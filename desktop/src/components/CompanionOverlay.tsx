@@ -17,7 +17,12 @@ import { useCompanionStore } from '../stores/companionStore';
 import { useDesktopStore } from '../stores/desktopStore';
 import { useAuthStore } from '../stores/authStore';
 import { useResponsiveDimensions } from '../hooks/useResponsiveDimensions';
-import { reminderService, ReminderItem } from '../services/reminderService';
+import { formatReminderIST, reminderService, ReminderItem } from '../services/reminderService';
+import {
+  ClockTimeValue,
+  DigitalClockTimePicker,
+  resolveClockTimeToDate,
+} from '../companion/DigitalClockTimePicker';
 import { questionEngineService } from '../services/questionEngineService';
 import { speechService } from '../services/speechService';
 import { animationController, AnimationControllerState } from '../services/animationController';
@@ -97,6 +102,20 @@ export const CompanionOverlay: React.FC = () => {
   const [isQuestionActive, setIsQuestionActive] = useState(false);
   const [isRemindersOpen, setIsRemindersOpen] = useState(false);
   const [pendingReminders, setPendingReminders] = useState<ReminderItem[]>([]);
+  const [unreadBellCount, setUnreadBellCount] = useState(0);
+  const [showAddReminderForm, setShowAddReminderForm] = useState(false);
+  const [manualRemTitle, setManualRemTitle] = useState('');
+  const [manualClockTime, setManualClockTime] = useState<ClockTimeValue>(() => {
+    const d = new Date(Date.now() + 15 * 60 * 1000);
+    const h24 = d.getHours();
+    return {
+      hour12: h24 % 12 || 12,
+      minute: d.getMinutes(),
+      meridiem: h24 >= 12 ? 'PM' : 'AM',
+    };
+  });
+  const [manualRemSaving, setManualRemSaving] = useState(false);
+  const [manualRemError, setManualRemError] = useState<string | null>(null);
   const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(null);
   const [animState, setAnimState] = useState<AnimationControllerState>(() =>
     animationController.getState()
@@ -178,6 +197,7 @@ export const CompanionOverlay: React.FC = () => {
     const unsubAlert = reminderService.onAlert((alert) => setActiveAlert(alert));
     const unsubReminders = reminderService.subscribe((items) => {
       setPendingReminders(items.filter((r) => r.status === 'pending' || r.status === 'snoozed'));
+      setUnreadBellCount(reminderService.getUnreadCount());
     });
     const unsubQuestion = questionEngineService.subscribe((qState) => {
       setIsQuestionActive(Boolean(qState.question || qState.followUp || qState.isThinking));
@@ -380,6 +400,7 @@ export const CompanionOverlay: React.FC = () => {
 
         <button
           type="button"
+          data-testid="header-reminders-bell-btn"
           onClick={() => {
             setIsMinimalSettingsOpen(false);
             setIsRemindersOpen((prev) => !prev);
@@ -389,11 +410,18 @@ export const CompanionOverlay: React.FC = () => {
               ? 'text-vcamp-warning bg-amber-50'
               : 'text-vcamp-muted hover:text-vcamp-primary'
           }`}
-          title="Reminders"
+          title="Reminders & Notifications"
         >
           <Bell className="w-3 h-3" />
-          {pendingReminders.length > 0 && (
-            <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 bg-vcamp-primary rounded-full" />
+          {(unreadBellCount > 0 || pendingReminders.length > 0) && (
+            <span
+              data-testid="bell-unread-badge"
+              className={`absolute -top-1 -right-1 min-w-[13px] h-[13px] px-0.5 rounded-full text-[8px] font-bold text-white flex items-center justify-center ${
+                unreadBellCount > 0 ? 'bg-vcamp-error' : 'bg-vcamp-primary'
+              }`}
+            >
+              {unreadBellCount > 0 ? unreadBellCount : pendingReminders.length}
+            </span>
           )}
         </button>
 
@@ -480,53 +508,184 @@ export const CompanionOverlay: React.FC = () => {
             <span className="font-semibold text-vcamp-text text-[11px] flex items-center gap-1">
               <Bell className="w-3 h-3 text-vcamp-primary" />
               Reminders ({pendingReminders.length})
+              {unreadBellCount > 0 && (
+                <span className="px-1 py-0.2 rounded bg-red-100 text-vcamp-error text-[9px] font-bold">
+                  {unreadBellCount} due
+                </span>
+              )}
             </span>
-            <button
-              type="button"
-              onClick={() => setIsRemindersOpen(false)}
-              className="text-vcamp-muted hover:text-vcamp-text"
-            >
-              <X className="w-3 h-3" />
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="bell-add-reminder-toggle"
+                onClick={() => {
+                  setManualRemError(null);
+                  setShowAddReminderForm((v) => !v);
+                }}
+                className="text-[10px] font-semibold text-vcamp-primary hover:underline"
+              >
+                {showAddReminderForm ? 'Cancel' : '+ Add reminder'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsRemindersOpen(false)}
+                className="text-vcamp-muted hover:text-vcamp-text"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
           </div>
-          <div className="max-h-32 overflow-y-auto space-y-1.5">
+
+          {showAddReminderForm && (() => {
+            const resolvedSchedule = resolveClockTimeToDate(manualClockTime);
+            return (
+              <form
+                data-testid="bell-add-reminder-form"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setManualRemError(null);
+                  const clean = manualRemTitle.trim();
+                  if (!clean) {
+                    setManualRemError('Please enter a reminder message.');
+                    return;
+                  }
+                  const finalSchedule = resolveClockTimeToDate(manualClockTime);
+                  setManualRemSaving(true);
+                  try {
+                    await reminderService.createReminder({
+                      title: clean,
+                      dueTime: finalSchedule.dueDate,
+                    });
+                    setManualRemTitle('');
+                    setShowAddReminderForm(false);
+                  } catch (err: any) {
+                    setManualRemError(err?.message || 'Failed to save reminder.');
+                  } finally {
+                    setManualRemSaving(false);
+                  }
+                }}
+                className="p-2 rounded-lg bg-slate-50 border border-vcamp-border space-y-1.5"
+              >
+                <input
+                  type="text"
+                  data-testid="manual-reminder-title"
+                  value={manualRemTitle}
+                  onChange={(e) => setManualRemTitle(e.target.value)}
+                  placeholder="Reminder message (e.g. Drink water)"
+                  className="w-full bg-white border border-vcamp-border rounded px-2 py-1 text-[11px] text-vcamp-text outline-none focus:border-vcamp-primary"
+                />
+                <DigitalClockTimePicker
+                  value={manualClockTime}
+                  onChange={setManualClockTime}
+                />
+                <p
+                  data-testid="manual-reminder-schedule-preview"
+                  className="text-[10px] text-vcamp-primary font-medium text-center"
+                >
+                  Schedules for {resolvedSchedule.isTomorrow ? 'Tomorrow' : 'Today'}, {resolvedSchedule.formattedTime}
+                </p>
+                {manualRemError && (
+                  <p className="text-[10px] text-vcamp-error">{manualRemError}</p>
+                )}
+                <button
+                  type="submit"
+                  data-testid="manual-reminder-submit"
+                  disabled={manualRemSaving}
+                  className="w-full py-1 rounded bg-vcamp-primary hover:bg-vcamp-primaryHover text-white text-[11px] font-semibold disabled:opacity-50"
+                >
+                  {manualRemSaving ? 'Saving...' : 'Save Reminder'}
+                </button>
+              </form>
+            );
+          })()}
+          <div className="max-h-40 overflow-y-auto space-y-1.5">
             {pendingReminders.length === 0 ? (
               <p className="text-[10px] text-vcamp-muted text-center py-2">No pending reminders.</p>
             ) : (
-              pendingReminders.map((r) => (
-                <div
-                  key={r.id}
-                  className="p-1.5 rounded-lg bg-slate-50 border border-vcamp-border flex items-center justify-between gap-1"
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="text-vcamp-text text-[10px] truncate font-medium">{r.title}</p>
-                    <span className="text-[9px] text-vcamp-primary">
-                      {new Date(r.dueTime).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </span>
+              pendingReminders.map((r) => {
+                const isFinalTriggered = r.notificationStatus === 'triggered';
+                const isEarlyTriggered = r.earlyAlertStatus === 'triggered' && !isFinalTriggered;
+                const isTriggered = isFinalTriggered || isEarlyTriggered;
+                const isUnread = isTriggered && !r.isRead;
+                return (
+                  <div
+                    key={r.id}
+                    className={`p-1.5 rounded-lg border flex items-center justify-between gap-1 ${
+                      isUnread
+                        ? 'bg-amber-50 border-amber-300'
+                        : 'bg-slate-50 border-vcamp-border'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="text-vcamp-text text-[10px] truncate font-medium">{r.title}</p>
+                      <span className="text-[9px] text-vcamp-primary block">
+                        Due: {formatReminderIST(r.dueTime)}
+                      </span>
+                      <span className="text-[8px] text-vcamp-muted block">
+                        {isFinalTriggered
+                          ? isUnread
+                            ? 'Final alert due (Unread)'
+                            : 'Final alert (Read)'
+                          : isEarlyTriggered
+                          ? isUnread
+                            ? 'Early 10m alert (Unread)'
+                            : 'Early 10m alert (Read)'
+                          : r.earlyNotifyAt && r.earlyAlertStatus === 'scheduled'
+                          ? `Early: ${formatReminderIST(r.earlyNotifyAt)} • Final: ${formatReminderIST(r.notifyAt || r.dueTime)}`
+                          : `Notify: ${formatReminderIST(r.notifyAt || r.dueTime)}`}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      {isUnread && (
+                        <button
+                          type="button"
+                          onClick={() => reminderService.markAsRead(r.id)}
+                          className="px-1 py-0.5 rounded bg-amber-100 text-amber-800 hover:bg-amber-200 text-[8px] font-semibold"
+                          title="Mark Read"
+                        >
+                          Read
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => reminderService.completeReminder(r.id)}
+                        className="p-1 rounded bg-emerald-50 text-vcamp-success hover:bg-emerald-100"
+                        title="Complete"
+                      >
+                        <Check className="w-2.5 h-2.5" />
+                      </button>
+                      {!isEarlyTriggered && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => reminderService.snoozeReminder(r.id, 5)}
+                            className="px-1 py-0.5 rounded bg-vcamp-secondary text-vcamp-primary hover:bg-blue-100 text-[8px] font-semibold"
+                            title="Snooze 5 min"
+                          >
+                            5m
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => reminderService.snoozeReminder(r.id, 10)}
+                            className="px-1 py-0.5 rounded bg-vcamp-secondary text-vcamp-primary hover:bg-blue-100 text-[8px] font-semibold"
+                            title="Snooze 10 min"
+                          >
+                            10m
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => reminderService.cancelReminder(r.id)}
+                        className="p-1 rounded bg-red-50 text-vcamp-error hover:bg-red-100"
+                        title="Cancel Reminder"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-0.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => reminderService.completeReminder(r.id)}
-                      className="p-1 rounded bg-emerald-50 text-vcamp-success hover:bg-emerald-100"
-                      title="Complete"
-                    >
-                      <Check className="w-2.5 h-2.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => reminderService.snoozeReminder(r.id, 10)}
-                      className="p-1 rounded bg-vcamp-secondary text-vcamp-primary hover:bg-blue-100"
-                      title="Snooze 10m"
-                    >
-                      <Clock className="w-2.5 h-2.5" />
-                    </button>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>

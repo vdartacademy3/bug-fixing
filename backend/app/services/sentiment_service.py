@@ -160,23 +160,30 @@ class AdvancedSentimentClassifier:
         if tamil_chars > 0 and tamil_chars >= len(re.findall(r'[a-zA-Z]', text)) * 0.4:
             return "ta"
         
-        # Check for Tanglish markers
+        # Check for Tanglish markers (including common informal spelling variations)
         lower = text.lower()
         tanglish_hits = 0
-        tanglish_markers = [
-            "irukku", "iruken", "irukinga", "romba", "semma", "nalla", "enna", "epdi", "apdi", 
-            "varuthu", "varala", "pannu", "pannunga", "mudiyala", "sari", "illa", "theriyala", 
-            "solunga", "machan", "thala", "kavala", "santhosham", "kadupu", "pa"
-        ]
+        tanglish_markers = {
+            "irukku", "iruken", "irukinga", "iruka", "irukka", "romba", "semma", "nalla",
+            "enna", "epdi", "eppadi", "apdi", "appadi", "varuthu", "varala", "pannu",
+            "pannunga", "panra", "panren", "panrathu", "panna", "mudiyala", "mudiyuma",
+            "mudiyumaa", "sari", "illa", "illai", "theriyala", "theriyum", "sollu",
+            "sollunga", "solunga", "machan", "thala", "kavala", "santhosham", "kadupu",
+            "pa", "enaku", "enakku", "enoda", "ennoda", "venum", "venumna", "venam",
+            "idha", "itha", "ithu", "indha", "intha", "puriyala", "konjam", "aagala",
+            "nethu", "naalaiku", "naalaikku", "innaiku", "innaikku", "sonna", "enga",
+            "naan", "oru", "nimishathula", "nimisham", "manikku", "kaalaila", "yen",
+            "vanakkam", "nanri", "nandri", "apram", "appuram", "kooda", "aama",
+        }
         words = lower.split()
         for w in words:
             clean_w = re.sub(r'[^a-zA-Z]', '', w)
             if clean_w in tanglish_markers:
                 tanglish_hits += 1
-                
-        if tanglish_hits >= 1 or (tanglish_hits > 0 and len(words) <= 4):
+
+        if tanglish_hits >= 1:
             return "tanglish"
-            
+
         return "en"
 
     def preprocess_text(self, text: str, lang: str) -> List[str]:
